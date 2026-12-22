@@ -81,7 +81,7 @@ Options:
   - `'analysis'` — findings only, no edits.
   - `'patch'` — findings + unified-diff `suggestedPatch`. Apply with `applyPatch`. Brittle to whitespace/context drift.
   - `'replace'` — findings + find/replace `suggestedEdits`. Apply with `applyEdits`. More reliable than unified diffs; recommended over `'patch'`.
-- `model: string` (default `'claude-opus-4-7'`) — any Claude model ID.
+- `model: string` (default `'claude-opus-5-6'`) — any Claude model ID. Requests stream with a 64K output budget and turn on server-side refusal fallback (beta `server-side-fallback-2026-07-01`).
 - `effort: 'low' | 'medium' | 'high' | 'xhigh' | 'max'` (default `'high'`) — passed to `output_config.effort`.
 - `maxDocsFiles: number` (default `25`) — caps how many docs files are fetched and sent to the model. Tighten your mapping globs if you regularly hit this.
 - `systemPromptExtra: string` — appended to the engine's system prompt for repo-specific rules ("treat anything under `internal/` as not user-facing").

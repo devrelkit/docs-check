@@ -8,6 +8,7 @@ interface FakeMessageContent {
 }
 interface FakeMessage {
   content: FakeMessageContent[]
+  stop_reason: string
   usage: {
     input_tokens: number
     output_tokens: number
@@ -19,6 +20,7 @@ interface FakeMessage {
 function fakeMessage(findings: Finding[], reasoning?: string): FakeMessage {
   return {
     content: [{ type: 'text', text: JSON.stringify({ findings, reasoning }) }],
+    stop_reason: 'end_turn',
     usage: {
       input_tokens: 100,
       output_tokens: 50,
@@ -33,14 +35,18 @@ function fakeAnthropic(responses: FakeMessage[]) {
   const calls: Array<{ messages: Array<{ role: string; content: string }> }> = []
   return {
     client: {
-      messages: {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        create: async (params: any): Promise<FakeMessage> => {
-          calls.push({ messages: params.messages })
-          if (call >= responses.length) {
-            throw new Error(`fake anthropic: out of responses (call #${call + 1})`)
-          }
-          return responses[call++]!
+      beta: {
+        messages: {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          stream: (params: any) => ({
+            finalMessage: async (): Promise<FakeMessage> => {
+              calls.push({ messages: params.messages })
+              if (call >= responses.length) {
+                throw new Error(`fake anthropic: out of responses (call #${call + 1})`)
+              }
+              return responses[call++]!
+            },
+          }),
         },
       },
     },
