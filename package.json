@@ -1,6 +1,6 @@
 {
   "name": "@devrelkit/docs-check",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "PR-driven documentation gap detection. Given a code PR and a docs source, identify which docs need updating and why.",
   "license": "MIT",
   "type": "module",

@@ -1,5 +1,5 @@
 import type Anthropic from '@anthropic-ai/sdk'
-import type { Message } from '@anthropic-ai/sdk/resources/messages'
+import type { BetaMessage, BetaMessageParam } from '@anthropic-ai/sdk/resources/beta/messages'
 import { applyEdits, applyPatch, type ApplyResult } from './edits.js'
 import type {
   ChangedFile,
@@ -11,7 +11,7 @@ import type {
   SuggestMode,
 } from './types.js'
 
-const DEFAULT_MODEL = 'claude-opus-4-7'
+const DEFAULT_MODEL = 'claude-opus-5-6'
 const DEFAULT_EFFORT = 'high'
 const DEFAULT_MAX_RETRIES = 2
 
@@ -55,6 +55,8 @@ Principles:
 - "high" severity = the doc is now factually incorrect or will mislead a user. "low" severity = the doc is still mostly correct but could be enriched (e.g. a new option exists that isn't mentioned).
 - If none of the docs files need updating, return an empty findings array. Do not invent issues to look thorough.
 - It is better to return zero findings than a noisy false positive.
+- Every edit must trace to the diff. Don't add examples, values, or parameters the diff doesn't show, and don't repeat something the doc already says.
+- Link to source code at a release tag or commit, never at a branch.
 
 Edit format guidance:
 - When generating PATCHES (suggest mode = "patch"): produce a unified diff that applies cleanly with \`git apply\`. Use the exact filename in the diff header. Keep context lines to the MINIMUM needed to uniquely anchor each hunk — typically 1–3 lines above and below the change. Long context blocks are more likely to drift from the file's actual content and cause the patch to fail. Match the house style shown in the sample files — same frontmatter shape, same MDX components, same heading and prose conventions.
@@ -215,8 +217,6 @@ const responseSchema = {
   additionalProperties: false,
 }
 
-type AnthropicMessage = { role: 'user' | 'assistant'; content: string }
-
 interface ApplyFailure {
   finding: Finding
   reason: string
@@ -234,34 +234,54 @@ export async function runAnalysis(
 
   const docContentByPath = new Map(input.matchedDocs.map((d) => [d.path, d.content]))
   const userPrompt = buildUserPrompt(input)
-  const messages: AnthropicMessage[] = [{ role: 'user', content: userPrompt }]
+  const messages: BetaMessageParam[] = [{ role: 'user', content: userPrompt }]
 
   const totalUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 }
   let findings: Finding[] = []
   let reasoning: string | undefined
   let attempt = 0
+  let schemaRetries = 0
 
   // Loop: call model → validate edits/patches → if any failed and retries left,
   // append a corrective user turn and call again. Each retry asks the model to
   // re-produce the whole findings array with corrected edits where needed.
   while (true) {
-    const response = (await anthropic.messages.create({
-      model,
-      max_tokens: 16000,
-      thinking: { type: 'adaptive' },
-      output_config: {
-        effort,
-        format: { type: 'json_schema', schema: responseSchema },
-      },
-      system: [
-        {
-          type: 'text',
-          text: SYSTEM_PROMPT + (options.systemPromptExtra ? `\n\n${options.systemPromptExtra}` : ''),
-          cache_control: { type: 'ephemeral' },
+    // Streamed so thinking plus the JSON answer can use a large output budget
+    // without request timeouts. A policy refusal is re-run on a fallback model.
+    const response = (await anthropic.beta.messages
+      .stream({
+        model,
+        max_tokens: 64000,
+        betas: ['server-side-fallback-2026-07-01'],
+        fallbacks: 'default',
+        thinking: { type: 'adaptive' },
+        output_config: {
+          effort,
+          format: { type: 'json_schema', schema: responseSchema },
         },
-      ],
-      messages,
-    } as Parameters<typeof anthropic.messages.create>[0])) as Message
+        system: [
+          {
+            type: 'text',
+            text: SYSTEM_PROMPT + (options.systemPromptExtra ? `\n\n${options.systemPromptExtra}` : ''),
+            cache_control: { type: 'ephemeral' },
+          },
+        ],
+        messages,
+      } as Parameters<typeof anthropic.beta.messages.stream>[0])
+      .finalMessage()) as BetaMessage
+
+    const usage = response.usage
+    totalUsage.inputTokens += usage.input_tokens ?? 0
+    totalUsage.outputTokens += usage.output_tokens ?? 0
+    totalUsage.cacheReadTokens += usage.cache_read_input_tokens ?? 0
+    totalUsage.cacheCreationTokens += usage.cache_creation_input_tokens ?? 0
+
+    const stopReason = response.stop_reason as string
+    // The answer didn't match the schema: discard it and ask again.
+    if (stopReason === 'schema_enforcement_failed' && schemaRetries++ < 2) continue
+    if (stopReason !== 'end_turn') {
+      throw new Error(`docs-check: model stopped early (${stopReason})`)
+    }
 
     const textBlock = response.content.find((b) => b.type === 'text')
     if (!textBlock || textBlock.type !== 'text') {
@@ -280,19 +300,15 @@ export async function runAnalysis(
     findings = parsed.findings ?? []
     reasoning = parsed.reasoning ?? reasoning
 
-    const usage = response.usage
-    totalUsage.inputTokens += usage.input_tokens ?? 0
-    totalUsage.outputTokens += usage.output_tokens ?? 0
-    totalUsage.cacheReadTokens += usage.cache_read_input_tokens ?? 0
-    totalUsage.cacheCreationTokens += usage.cache_creation_input_tokens ?? 0
-
     if (!validateEnabled) break
 
     const failures = validateFindings(findings, docContentByPath, input.suggest)
     if (failures.length === 0 || attempt >= maxRetries) break
 
     attempt++
-    messages.push({ role: 'assistant', content: textBlock.text })
+    // Send the whole response back, thinking included, so the retry keeps the
+    // model's reasoning and the history stays append-only.
+    messages.push({ role: 'assistant', content: response.content as BetaMessageParam['content'] })
     messages.push({
       role: 'user',
       content: buildRetryPrompt(failures, docContentByPath, input.suggest),
